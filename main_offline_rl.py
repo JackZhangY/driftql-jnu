@@ -12,7 +12,7 @@ import tqdm
 from absl import app, flags
 from ml_collections import config_flags
 
-from agents import agents
+from agents import offline_agents
 from envs.env_utils import make_env_and_datasets
 from utils.datasets import Dataset, ReplayBuffer
 from utils.evaluation import evaluate, flatten
@@ -26,7 +26,13 @@ flags.DEFINE_integer('seed', 0, 'Random seed.')
 flags.DEFINE_string('env_name', 'cube-double-play-singletask-v0', 'Environment (dataset) name.')
 flags.DEFINE_string('save_dir', 'drift_logs/', 'Save directory.')
 # flags.DEFINE_bool('save_with_env_name', False, 'Whether to place runs under save_dir/env_name/.')
-flags.DEFINE_string('cfg_name', 'default/', 'config name used for current run')
+flags.DEFINE_string(
+    'cfg_name',
+    'default/',
+    'Config name used in the save path. May be a str.format template over the '
+    'agent config fields and {seed}/{env_name}, e.g. '
+    '"alpha{alpha_pos}_R{drift_temp}_{drift_kernel}/".',
+)
 flags.DEFINE_string('restore_path', None, 'Restore path.')
 flags.DEFINE_integer('restore_epoch', None, 'Restore epoch.')
 flags.DEFINE_string(
@@ -50,7 +56,40 @@ flags.DEFINE_float('p_aug', None, 'Probability of applying image augmentation.')
 flags.DEFINE_integer('frame_stack', None, 'Number of frames to stack.')
 flags.DEFINE_integer('balanced_sampling', 0, 'Whether to use balanced sampling for online fine-tuning.')
 
-config_flags.DEFINE_config_file('agent', 'agents/driftql.py', lock_config=False)
+config_flags.DEFINE_config_file('agent', 'agents/offline/driftql.py', lock_config=False)
+
+
+def resolve_cfg_name(flags):
+    """Expand ``--cfg_name`` if it is a ``str.format`` template.
+
+    Template keys are all fields of the agent config (after CLI overrides,
+    since ``absl`` has already parsed the flags) plus ``seed`` and ``env_name``.
+    Names without ``{`` (including the default ``'default/'``) are returned
+    unchanged.  Example::
+
+        --cfg_name='{drift_kernel}_R{drift_temp}_seed{seed}/'
+
+    Note that the save path already ends with a ``seed{seed}/`` component, so
+    including ``{seed}`` here is optional.
+    """
+    name = flags.cfg_name
+    if '{' not in name:
+        return name
+
+    values = dict(flags.agent)
+    values.update(seed=flags.seed, env_name=flags.env_name)
+    try:
+        name = name.format(**values)
+    except KeyError as e:
+        raise ValueError(
+            f'Unknown key {e} in --cfg_name={flags.cfg_name!r}. '
+            f'Available keys: {sorted(values)}'
+        ) from e
+
+    # Keep cfg_name a single, space-free path component (a trailing '/' in the
+    # template is dropped instead of becoming a trailing '_').
+    parts = name.replace(os.sep, '/').replace(' ', '').split('/')
+    return '_'.join(part for part in parts if part)
 
 
 def main(_):
@@ -68,7 +107,7 @@ def main(_):
         'offline',
         FLAGS.agent['agent_name'],
         FLAGS.env_name,
-        FLAGS.cfg_name,
+        resolve_cfg_name(FLAGS),
         f'seed{FLAGS.seed}',
     )
 
@@ -117,7 +156,7 @@ def main(_):
     # Create agent.
     example_batch = train_dataset.sample(1)
 
-    agent_class = agents[config['agent_name']]
+    agent_class = offline_agents[config['agent_name']]
     agent = agent_class.create(
         FLAGS.seed,
         example_batch['observations'],
@@ -157,7 +196,16 @@ def main(_):
                 step = 0
                 ob, _ = env.reset()
 
-            action = agent.sample_actions(observations=ob, temperature=1, seed=key)
+            # DFP/QGDP reserve best-of-N for evaluation; online interaction
+            # uses a single stochastic sample (more exploration, no argmax).
+            sample_kwargs = {}
+            if config['agent_name'] == 'dfp':
+                sample_kwargs['use_bon'] = False
+            elif config['agent_name'] == 'qgdp':
+                sample_kwargs['eval_bon'] = -1
+            action = agent.sample_actions(
+                observations=ob, temperature=1, seed=key, **sample_kwargs
+            )
             action = np.array(action)
 
             next_ob, reward, terminated, truncated, info = env.step(action.copy())

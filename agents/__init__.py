@@ -1,17 +1,33 @@
+"""Agent registries.
+
+Agents are organized by learning paradigm:
+
+- ``offline_agents``: offline RL agents under ``agents/offline``.
+- ``online_agents``: online RL agents under ``agents/online`` (to be added).
+
+``agents`` is kept as a backward-compatible alias for ``offline_agents``.
+New code should use ``offline_agents`` / ``online_agents`` explicitly.
+"""
+
 import importlib
 from collections.abc import Mapping
 
 
-_AGENT_SPECS = {
-    'dfp': ('agents.dfp', 'DFPAgent'),
-    'diffusion_ql': ('agents.diffusion_ql', 'DiffusionQLAgent'),
-    'driftql': ('agents.driftql', 'DriftQLAgent'),
-    'fql': ('agents.fql', 'FQLAgent'),
-    'idql': ('agents.idql', 'IDQLAgent'),
-    'ifql': ('agents.ifql', 'IFQLAgent'),
-    'iql': ('agents.iql', 'IQLAgent'),
-    'rebrac': ('agents.rebrac', 'ReBRACAgent'),
-    'sac': ('agents.sac', 'SACAgent'),
+_OFFLINE_AGENT_SPECS = {
+    'dfp': ('agents.offline.dfp', 'DFPAgent'),
+    'diffusion_ql': ('agents.offline.diffusion_ql', 'DiffusionQLAgent'),
+    'driftql': ('agents.offline.driftql', 'DriftQLAgent'),
+    'fql': ('agents.offline.fql', 'FQLAgent'),
+    'idql': ('agents.offline.idql', 'IDQLAgent'),
+    'ifql': ('agents.offline.ifql', 'IFQLAgent'),
+    'iql': ('agents.offline.iql', 'IQLAgent'),
+    'qgdp': ('agents.offline.qgdp', 'QGDPAgent'),
+    'rebrac': ('agents.offline.rebrac', 'ReBRACAgent'),
+    'sac': ('agents.offline.sac', 'SACAgent'),
+}
+
+_ONLINE_AGENT_SPECS = {
+    'qgdp': ('agents.online.qgdp', 'QGDPAgent'),
 }
 
 
@@ -38,4 +54,8 @@ class AgentRegistry(Mapping):
         return len(self._specs)
 
 
-agents = AgentRegistry(_AGENT_SPECS)
+offline_agents = AgentRegistry(_OFFLINE_AGENT_SPECS)
+online_agents = AgentRegistry(_ONLINE_AGENT_SPECS)
+
+# Backward-compatible alias for code that still does ``agents[name]``.
+agents = offline_agents

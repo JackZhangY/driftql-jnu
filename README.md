@@ -83,7 +83,7 @@ Devices: [CudaDevice(id=0)]
 
 ## Usage
 
-The main implementation of DriftQL is in [agents/driftql.py](agents/driftql.py), and our implementations of baselines can also be found in the same directory.
+The main implementation of DriftQL is in [agents/offline/driftql.py](agents/offline/driftql.py), and our implementations of baselines can also be found in the same directory.
 Here are some example commands:
 
 ```bash
