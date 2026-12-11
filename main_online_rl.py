@@ -1,8 +1,9 @@
 """Online RL training entry point.
 
 The offline counterpart lives in ``main_offline_rl.py``. This script:
-  - creates a train/eval online-RL environment (DMControl is implemented in
-    ``make_online_env``; other online env families can be added there),
+  - creates a train/eval online-RL environment (DMControl and MuJoCo are
+    implemented in ``make_online_env``; other online env families can be
+    added there),
   - fills a replay buffer with online transitions,
   - updates the agent on replay batches after a random warm-up phase,
   - periodically evaluates with ``utils/evaluation.evaluate``.
@@ -46,8 +47,8 @@ flags.DEFINE_string('run_group', 'Debug', 'Run group.')
 flags.DEFINE_integer('seed', 0, 'Random seed.')
 flags.DEFINE_string(
     'env_type', 'dmc',
-    'Online env family. "dmc" is implemented in make_online_env; add other '
-    'online RL env families there as they are supported.',
+    'Online env family: "dmc" or "mujoco". Add other online RL env families '
+    'as branches in make_online_env.',
 )
 flags.DEFINE_string('env_name', 'cheetah-run', 'Environment name.')
 flags.DEFINE_string('save_dir', 'drift_logs/', 'Save directory.')
@@ -81,6 +82,12 @@ flags.DEFINE_bool('visual', False, 'Use RGB observations for DMControl.')
 flags.DEFINE_integer('image_size', 84, 'DMControl render size.')
 flags.DEFINE_integer('dmc_camera', 0, 'DMControl camera id (quadruped uses 2).')
 
+# MuJoCo options.
+flags.DEFINE_integer(
+    'mujoco_max_episode_steps', None,
+    'Optional episode length for gymnasium MuJoCo tasks (default: gym default).',
+)
+
 config_flags.DEFINE_config_file(
     'agent', 'agents/online/qgdp.py', lock_config=False
 )
@@ -109,9 +116,9 @@ def resolve_cfg_name(flags):
 def make_online_env(env_name, seed, env_type):
     """Create online train/eval envs.
 
-    ``env_type`` selects the online RL environment family. DMControl is the
-    only family implemented for now; other online env families should be
-    added as additional branches here.
+    ``env_type`` selects the online RL environment family. DMControl and
+    MuJoCo are implemented; other online env families should be added as
+    additional branches here.
     """
     if env_type == 'dmc':
         from envs.dmc_utils import make_dmc_env
@@ -128,6 +135,17 @@ def make_online_env(env_name, seed, env_type):
             image_size=FLAGS.image_size,
             camera=FLAGS.dmc_camera,
             monitor=True,
+        )
+        return env, eval_env
+
+    if env_type == 'mujoco':
+        from envs.mujoco_utils import make_mujoco_env
+
+        env, eval_env, _, _ = make_mujoco_env(
+            env_name,
+            seed=seed,
+            eval_seed=seed + 1000,
+            max_episode_steps=FLAGS.mujoco_max_episode_steps,
         )
         return env, eval_env
 

@@ -229,11 +229,17 @@ class QGDPAgent(flax.struct.PyTreeNode):
         beta = self.config['q_beta']
         tilde_a = jnp.clip(gen_a + beta * q_grad, -1.0, 1.0)  # [B, Ngen, A]
 
-        # 2. keep only actions whose Q value actually improved.
-        tilde_flat = tilde_a.reshape(batch_size * Ngen, action_dim)
-        q_vals_tilde = _q_values(tilde_flat).reshape(batch_size, Ngen)  # [B, Ngen]
-        keep_tilde = q_vals_tilde > q_vals  # [B, Ngen]; ties keep gen_a
-        pi_pos_a = jnp.where(keep_tilde[..., None], tilde_a, gen_a)  # [B, Ngen, A]
+        # 2. Optionally keep only actions whose Q value actually improved.
+        if self.config['use_pi_filter']:
+            tilde_flat = tilde_a.reshape(batch_size * Ngen, action_dim)
+            q_vals_tilde = _q_values(tilde_flat).reshape(batch_size, Ngen)  # [B, Ngen]
+            keep_tilde = q_vals_tilde > q_vals  # [B, Ngen]; ties keep gen_a
+            pi_pos_a = jnp.where(keep_tilde[..., None], tilde_a, gen_a)  # [B, Ngen, A]
+            improved_ratio = jnp.mean(keep_tilde.astype(jnp.float32))
+        else:
+            # Use every Q-gradient candidate as a positive (no Q comparison).
+            pi_pos_a = tilde_a  # [B, Ngen, A]
+            improved_ratio = jnp.ones((), dtype=jnp.float32)
         # Positives are fixed targets for the drift loss (no actor gradient).
         pi_pos_a = jax.lax.stop_gradient(pi_pos_a)
 
@@ -263,8 +269,9 @@ class QGDPAgent(flax.struct.PyTreeNode):
             'pi_drift_norm': pi_drift_norm,
             'pi_drift_attract_norm': pi_attract_norm,
             'pi_drift_repel_norm': pi_repel_norm,
-            # Fraction of pi_pos_a entries updated by the Q-gradient.
-            'pi_improved_ratio': jnp.mean(keep_tilde.astype(jnp.float32)),
+            # Fraction of pi_pos_a entries updated by the Q-gradient
+            # (1.0 when use_pi_filter=False, since all tilde_a are used).
+            'pi_improved_ratio': improved_ratio,
         }
 
         return actor_loss, info
@@ -425,6 +432,7 @@ class QGDPAgent(flax.struct.PyTreeNode):
         config['q_agg_actor'] = str(
             _cfg_get(config, 'q_agg_actor', _cfg_get(config, 'q_agg', 'min'))
         )
+        config['use_pi_filter'] = bool(_cfg_get(config, 'use_pi_filter', True))
         config['eval_bon'] = int(_cfg_get(config, 'eval_bon', 8))
 
         return cls(rng, network=network, config=flax.core.FrozenDict(**config))
@@ -448,6 +456,7 @@ def get_config():
             q_agg='min',  # "min" or "mean" for critic target
             q_agg_actor='mean',  # "min" or "mean" for actor Q values
             q_beta=1.0,  # step size of the Q-gradient candidate update
+            use_pi_filter=True,  # If False, use all tilde_a as PI positives.
             # Evaluation action sampling: eval_bon > 0 -> best-of-N with that
             # many candidates; eval_bon <= 0 -> single stochastic sample.
             eval_bon=8,
