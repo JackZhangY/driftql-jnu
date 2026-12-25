@@ -137,6 +137,8 @@ class DMControlEnv(gymnasium.Env):
             high=np.ones(action_shape, dtype=np.float32),
             dtype=np.float32,
         )
+        # Seed the action space RNG so warm-up action_space.sample() is reproducible.
+        self.action_space.seed(seed)
 
         # Number of agent steps per episode.
         self.max_ep_timesteps = max(

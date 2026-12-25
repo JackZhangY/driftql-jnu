@@ -42,6 +42,8 @@ def evaluate(
     num_video_episodes=0,
     video_frame_skip=3,
     eval_temperature=0,
+    seed=None,
+    rng=None,
 ):
     """Evaluate the agent in the environment.
 
@@ -53,11 +55,20 @@ def evaluate(
         num_video_episodes: Number of episodes to render. These episodes are not included in the statistics.
         video_frame_skip: Number of frames to skip between renders.
         eval_temperature: Action sampling temperature.
+        seed: Optional integer seed for the evaluation action sampler. Used only
+            when ``rng`` is None; if both are None a seed is drawn from the
+            global numpy RNG (legacy behavior).
+        rng: Optional JAX PRNG key used as the base key for action sampling.
+            Takes precedence over ``seed``.
 
     Returns:
         A tuple containing the statistics, trajectories, and rendered videos.
     """
-    actor_fn = supply_rng(agent.sample_actions, rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
+    if rng is None:
+        if seed is None:
+            seed = np.random.randint(0, 2**32)
+        rng = jax.random.PRNGKey(seed)
+    actor_fn = supply_rng(agent.sample_actions, rng=rng)
     trajs = []
     stats = defaultdict(list)
 

@@ -35,25 +35,29 @@ class Dataset(FrozenDict):
     """Dataset class."""
 
     @classmethod
-    def create(cls, freeze=True, **fields):
+    def create(cls, freeze=True, seed=None, **fields):
         """Create a dataset from the fields.
 
         Args:
             freeze: Whether to freeze the arrays.
+            seed: Optional seed for a dedicated numpy Generator used by
+                ``sample`` (keeps sampling independent of the global numpy RNG).
             **fields: Keys and values of the dataset.
         """
         data = fields
         assert 'observations' in data
         if freeze:
             jax.tree_util.tree_map(lambda arr: arr.setflags(write=False), data)
-        return cls(data)
+        return cls(data, seed=seed)
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, seed=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.size = get_size(self._dict)
         self.frame_stack = None  # Number of frames to stack; set outside the class.
         self.p_aug = None  # Image augmentation probability; set outside the class.
         self.return_next_actions = False  # Whether to additionally return next actions; set outside the class.
+        # Dedicated RNG for sampling; None falls back to the global numpy RNG.
+        self._rng = np.random.default_rng(seed) if seed is not None else None
 
         # Compute terminal and initial locations.
         self.terminal_locs = np.nonzero(self['terminals'] > 0)[0]
@@ -61,7 +65,9 @@ class Dataset(FrozenDict):
 
     def get_random_idxs(self, num_idxs):
         """Return `num_idxs` random indices."""
-        return np.random.randint(self.size, size=num_idxs)
+        if self._rng is None:
+            return np.random.randint(self.size, size=num_idxs)
+        return self._rng.integers(self.size, size=num_idxs)
 
     def sample(self, batch_size: int, idxs=None):
         """Sample a batch of transitions."""
@@ -85,7 +91,8 @@ class Dataset(FrozenDict):
             batch['next_observations'] = jax.tree_util.tree_map(lambda *args: np.concatenate(args, axis=-1), *next_obs)
         if self.p_aug is not None:
             # Apply random-crop image augmentation.
-            if np.random.rand() < self.p_aug:
+            draw = self._rng.random() if self._rng is not None else np.random.rand()
+            if draw < self.p_aug:
                 self.augment(batch, ['observations', 'next_observations'])
         return batch
 
@@ -101,7 +108,10 @@ class Dataset(FrozenDict):
         """Apply image augmentation to the given keys."""
         padding = 3
         batch_size = len(batch[keys[0]])
-        crop_froms = np.random.randint(0, 2 * padding + 1, (batch_size, 2))
+        if self._rng is None:
+            crop_froms = np.random.randint(0, 2 * padding + 1, (batch_size, 2))
+        else:
+            crop_froms = self._rng.integers(0, 2 * padding + 1, (batch_size, 2))
         crop_froms = np.concatenate([crop_froms, np.zeros((batch_size, 1), dtype=np.int64)], axis=1)
         for key in keys:
             batch[key] = jax.tree_util.tree_map(
@@ -117,12 +127,13 @@ class ReplayBuffer(Dataset):
     """
 
     @classmethod
-    def create(cls, transition, size):
+    def create(cls, transition, size, seed=None):
         """Create a replay buffer from the example transition.
 
         Args:
             transition: Example transition (dict).
             size: Size of the replay buffer.
+            seed: Optional seed for a dedicated sampling RNG.
         """
 
         def create_buffer(example):
@@ -130,15 +141,16 @@ class ReplayBuffer(Dataset):
             return np.zeros((size, *example.shape), dtype=example.dtype)
 
         buffer_dict = jax.tree_util.tree_map(create_buffer, transition)
-        return cls(buffer_dict)
+        return cls(buffer_dict, seed=seed)
 
     @classmethod
-    def create_from_initial_dataset(cls, init_dataset, size):
+    def create_from_initial_dataset(cls, init_dataset, size, seed=None):
         """Create a replay buffer from the initial dataset.
 
         Args:
             init_dataset: Initial dataset.
             size: Size of the replay buffer.
+            seed: Optional seed for a dedicated sampling RNG.
         """
 
         def create_buffer(init_buffer):
@@ -147,12 +159,12 @@ class ReplayBuffer(Dataset):
             return buffer
 
         buffer_dict = jax.tree_util.tree_map(create_buffer, init_dataset)
-        dataset = cls(buffer_dict)
+        dataset = cls(buffer_dict, seed=seed)
         dataset.size = dataset.pointer = get_size(init_dataset)
         return dataset
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, seed=None, **kwargs):
+        super().__init__(*args, seed=seed, **kwargs)
 
         self.max_size = get_size(self._dict)
         self.size = 0

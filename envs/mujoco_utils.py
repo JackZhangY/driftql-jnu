@@ -41,6 +41,10 @@ def _make_env(env_name, seed, max_episode_steps, render_mode, monitor):
 
     # Seed the underlying env RNG. EpisodeMonitor forwards reset arguments.
     env.reset(seed=seed)
+    # env.reset(seed) does not seed the action space (RescaleAction creates a
+    # fresh Box); seed it explicitly so warm-up action_space.sample() is
+    # reproducible across runs.
+    env.action_space.seed(seed)
     return env
 
 

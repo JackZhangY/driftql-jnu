@@ -194,7 +194,7 @@ def main(_):
         masks=np.ones((), dtype=np.float32),
         next_observations=np.asarray(ob),
     )
-    replay_buffer = ReplayBuffer.create(example_transition, size=FLAGS.buffer_size)
+    replay_buffer = ReplayBuffer.create(example_transition, size=FLAGS.buffer_size, seed=FLAGS.seed)
 
     # Create the online agent.
     agent_class = online_agents[config['agent_name']]
@@ -212,6 +212,7 @@ def main(_):
     first_time = time.time()
     last_time = time.time()
     rng = jax.random.PRNGKey(FLAGS.seed)
+    eval_rng_base = jax.random.PRNGKey(FLAGS.seed)
     done = True
     ob = None
     update_info = {}
@@ -309,6 +310,7 @@ def main(_):
                 num_eval_episodes=FLAGS.eval_episodes,
                 num_video_episodes=FLAGS.video_episodes,
                 video_frame_skip=FLAGS.video_frame_skip,
+                rng=jax.random.fold_in(eval_rng_base, step),
             )
             eval_metrics = {f'evaluation/{k}': v for k, v in eval_info.items()}
             eval_logger.log(eval_metrics, step=step)
