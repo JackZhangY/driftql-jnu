@@ -37,7 +37,7 @@ from ml_collections import config_flags
 
 from agents import online_agents
 from utils.datasets import ReplayBuffer
-from utils.evaluation import evaluate, flatten
+from utils.evaluation import flatten
 from utils.flax_utils import restore_agent, save_agent
 from utils.log_utils import CsvLogger, get_flag_dict
 
@@ -71,6 +71,10 @@ flags.DEFINE_integer('log_interval', 10000, 'Logging interval (env steps).')
 flags.DEFINE_integer('eval_interval', 10000, 'Evaluation interval (env steps).')
 flags.DEFINE_integer('save_interval', 100000, 'Saving interval (env steps).')
 flags.DEFINE_integer('eval_episodes', 10, 'Number of evaluation episodes.')
+flags.DEFINE_integer(
+    'num_eval_envs', 10,
+    'Number of parallel evaluation environments (SyncVectorEnv).',
+)
 flags.DEFINE_integer('video_episodes', 0, 'Number of evaluation video episodes.')
 flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
 
@@ -114,11 +118,12 @@ def resolve_cfg_name(flags):
 
 
 def make_online_env(env_name, seed, env_type):
-    """Create online train/eval envs.
+    """Create the single training env and the parallel vector eval env.
 
     ``env_type`` selects the online RL environment family. DMControl and
     MuJoCo are implemented; other online env families should be added as
-    additional branches here.
+    additional branches here. The returned ``eval_env`` is a SyncVectorEnv
+    with ``FLAGS.num_eval_envs`` parallel eval envs.
     """
     if env_type == 'dmc':
         from envs.dmc_utils import make_dmc_env
@@ -135,6 +140,7 @@ def make_online_env(env_name, seed, env_type):
             image_size=FLAGS.image_size,
             camera=FLAGS.dmc_camera,
             monitor=True,
+            num_eval_envs=FLAGS.num_eval_envs,
         )
         return env, eval_env
 
@@ -146,6 +152,7 @@ def make_online_env(env_name, seed, env_type):
             seed=seed,
             eval_seed=seed + 1000,
             max_episode_steps=FLAGS.mujoco_max_episode_steps,
+            num_eval_envs=FLAGS.num_eval_envs,
         )
         return env, eval_env
 
@@ -154,6 +161,75 @@ def make_online_env(env_name, seed, env_type):
         f'Unsupported online env_type: {env_type!r}. '
         'Add a branch in make_online_env.'
     )
+
+
+
+def evaluate_parallel(
+    agent, eval_env, num_eval_episodes, config=None, eval_temperature=0, rng=None
+):
+    """Evaluate ``agent`` in parallel on a vectorized eval env.
+
+    Runs ``num_eval_episodes`` episodes using ``eval_env.num_envs`` parallel
+    environments (in ceil(num_eval_episodes / num_envs) rounds) and returns
+    means with the same core metric names as ``utils.evaluation.evaluate``.
+    """
+    del config  # Kept for interface compatibility with evaluate().
+    num_envs = eval_env.num_envs
+    if rng is None:
+        rng = jax.random.PRNGKey(0)
+
+    all_returns = []
+    all_lengths = []
+    all_final_rewards = []
+    all_durations = []
+
+    remaining = int(num_eval_episodes)
+    while remaining > 0:
+        n = min(num_envs, remaining)
+        target = np.zeros(num_envs, dtype=bool)
+        target[:n] = True
+
+        obs, _ = eval_env.reset()
+        returns = np.zeros(num_envs, dtype=np.float64)
+        lengths = np.zeros(num_envs, dtype=np.int64)
+        final_rewards = np.zeros(num_envs, dtype=np.float64)
+        durations = np.zeros(num_envs, dtype=np.float64)
+        # Inactive envs in a partial round are treated as already done.
+        dones = ~target
+        start_time = time.time()
+
+        while not np.all(dones):
+            rng, key = jax.random.split(rng)
+            actions = agent.sample_actions(
+                observations=obs,
+                temperature=eval_temperature,
+                seed=key,
+            )
+            actions = np.asarray(actions, dtype=np.float32)
+            obs, rewards, terminated, truncated, _ = eval_env.step(actions)
+            rewards = np.asarray(rewards, dtype=np.float64)
+            active = target & ~dones
+            returns += rewards * active
+            lengths += active.astype(np.int64)
+            final_rewards = np.where(active, rewards, final_rewards)
+            new_dones = np.logical_or(terminated, truncated)
+            just_done = active & new_dones
+            if np.any(just_done):
+                durations[just_done] = time.time() - start_time
+            dones = dones | new_dones
+
+        all_returns.extend(returns[:n].tolist())
+        all_lengths.extend(lengths[:n].tolist())
+        all_final_rewards.extend(final_rewards[:n].tolist())
+        all_durations.extend(durations[:n].tolist())
+        remaining -= n
+
+    return {
+        'episode.return': float(np.mean(all_returns)),
+        'episode.final_reward': float(np.mean(all_final_rewards)),
+        'episode.length': float(np.mean(all_lengths)),
+        'episode.duration': float(np.mean(all_durations)),
+    }
 
 
 def main(_):
@@ -178,6 +254,11 @@ def main(_):
 
     random.seed(FLAGS.seed)
     np.random.seed(FLAGS.seed)
+
+    if FLAGS.video_episodes > 0:
+        raise NotImplementedError(
+            'Parallel evaluation does not support video_episodes > 0.'
+        )
 
     env, eval_env = make_online_env(
         FLAGS.env_name, FLAGS.seed, FLAGS.env_type
@@ -233,7 +314,7 @@ def main(_):
             action = env.action_space.sample()
         else:
             sample_kwargs = {}
-            if config['agent_name'] == 'qgdp':
+            if config['agent_name'] in ('qgdp', 'wqgdp'):
                 # Online interaction uses a single stochastic sample.
                 sample_kwargs['eval_bon'] = -1
             action = agent.sample_actions(
@@ -303,14 +384,13 @@ def main(_):
         if FLAGS.eval_interval != 0 and (
             step == 1 or step % FLAGS.eval_interval == 0
         ):
-            eval_info, _, _ = evaluate(
+            eval_rng = jax.random.fold_in(eval_rng_base, step)
+            eval_info = evaluate_parallel(
                 agent=agent,
-                env=eval_env,
-                config=config,
+                eval_env=eval_env,
                 num_eval_episodes=FLAGS.eval_episodes,
-                num_video_episodes=FLAGS.video_episodes,
-                video_frame_skip=FLAGS.video_frame_skip,
-                rng=jax.random.fold_in(eval_rng_base, step),
+                config=config,
+                rng=eval_rng,
             )
             eval_metrics = {f'evaluation/{k}': v for k, v in eval_info.items()}
             eval_logger.log(eval_metrics, step=step)

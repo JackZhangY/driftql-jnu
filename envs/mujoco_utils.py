@@ -21,6 +21,7 @@ For headless rendering / video, set ``MUJOCO_GL=egl``.
 """
 
 import gymnasium
+from gymnasium.vector import SyncVectorEnv
 from gymnasium.wrappers import RescaleAction
 
 from envs.env_utils import EpisodeMonitor
@@ -48,6 +49,34 @@ def _make_env(env_name, seed, max_episode_steps, render_mode, monitor):
     return env
 
 
+def make_eval_vec_env(
+    env_name: str,
+    seed: int,
+    num_envs: int,
+    max_episode_steps: int = None,
+):
+    """Create ``num_envs`` parallel MuJoCo eval envs in a SyncVectorEnv.
+
+    Sub-env ``i`` is seeded with ``seed + i * 100``.
+    """
+
+    def _env_fn(env_seed):
+        def _thunk():
+            return _make_env(
+                env_name,
+                seed=env_seed,
+                max_episode_steps=max_episode_steps,
+                render_mode=None,
+                monitor=False,
+            )
+
+        return _thunk
+
+    return SyncVectorEnv(
+        [_env_fn(seed + i * 100) for i in range(num_envs)]
+    )
+
+
 def make_mujoco_env(
     env_name: str,
     seed: int = 0,
@@ -55,21 +84,26 @@ def make_mujoco_env(
     max_episode_steps: int = None,
     render_mode: str = "rgb_array",
     monitor: bool = True,
+    num_eval_envs: int = 10,
 ):
-    """Create a MuJoCo train/eval env pair.
+    """Create a single MuJoCo train env and a parallel eval env.
 
     Mirrors ``make_dmc_env`` and returns ``(env, eval_env, None, None)``.
+    ``env`` is a single training env; ``eval_env`` is a ``SyncVectorEnv``
+    containing ``num_eval_envs`` parallel evaluation envs (sub-env ``i``
+    seeded with ``eval_seed + i * 100``).
 
     Args:
         env_name: Gymnasium MuJoCo task id, e.g. ``"HalfCheetah-v4"``,
             ``"Hopper-v4"``, ``"Walker2d-v4"``, ``"Ant-v4"``.
         seed: Seed for the training env.
-        eval_seed: Seed for the evaluation env. Defaults to ``seed + 1000``.
+        eval_seed: Base seed for the evaluation envs. Defaults to ``seed + 1000``.
         max_episode_steps: Optional episode length override. If ``None``, the
             gymnasium registry default is used (usually 1000).
-        render_mode: Gymnasium render mode. Defaults to ``"rgb_array"`` so
-            ``evaluate`` can record videos; pass ``None`` to disable rendering.
-        monitor: Wrap both envs with ``EpisodeMonitor`` for episode metrics.
+        render_mode: Gymnasium render mode for the training env. Defaults to
+            ``"rgb_array"``; pass ``None`` to disable rendering.
+        monitor: Wrap the training env with ``EpisodeMonitor``.
+        num_eval_envs: Number of parallel evaluation environments.
 
     Returns:
         ``(env, eval_env, None, None)``.
@@ -84,11 +118,10 @@ def make_mujoco_env(
         render_mode=render_mode,
         monitor=monitor,
     )
-    eval_env = _make_env(
+    eval_env = make_eval_vec_env(
         env_name,
         seed=eval_seed,
+        num_envs=num_eval_envs,
         max_episode_steps=max_episode_steps,
-        render_mode=render_mode,
-        monitor=monitor,
     )
     return env, eval_env, None, None

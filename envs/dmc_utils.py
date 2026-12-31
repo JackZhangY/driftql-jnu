@@ -34,6 +34,8 @@ from dm_control.suite.pendulum import (
 )
 from dm_control.suite.wrappers import action_scale
 from gymnasium.spaces import Box
+from gymnasium.vector import SyncVectorEnv
+from shimmy import DmControlCompatibilityV0
 
 from envs.env_utils import EpisodeMonitor
 
@@ -208,6 +210,174 @@ class DMControlEnv(gymnasium.Env):
         self.env.close()
 
 
+class _DMCVectorEnv(gymnasium.Env):
+    """Single DMControl env wrapped with Shimmy's DmControlCompatibilityV0.
+
+    Mirrors ``DMControlEnv``'s interface (flattened float32 observations,
+    [-1, 1] actions, frame_skip/frame_stack/horizon handling) so it can be
+    placed inside ``gymnasium.vector.SyncVectorEnv`` for parallel evaluation.
+    """
+
+    metadata = {'render_modes': ['rgb_array']}
+
+    def __init__(
+        self,
+        task,
+        seed=0,
+        visual=False,
+        frame_skip=1,
+        frame_stack=1,
+        horizon=1000,
+        image_size=84,
+        camera=0,
+    ):
+        super().__init__()
+        self.task_name = task
+        self.seed = seed
+        self.visual = bool(visual)
+        self.frame_skip = int(frame_skip)
+        self.frame_stack = int(frame_stack)
+        self.horizon = int(horizon)
+        self.image_size = int(image_size)
+        self.camera = int(camera)
+
+        self.domain, self.task = task.split('-', 1)
+        self._camera_id = {'quadruped': 2}.get(self.domain, self.camera)
+        if self.domain == 'pendulum' and self.task == 'swingup_dense':
+            base_env = make_pendulum_swingup_dense(random=seed)
+            base_env.task.visualize_reward = False
+        else:
+            base_env = suite.load(
+                self.domain,
+                self.task,
+                task_kwargs={'random': seed},
+                visualize_reward=False,
+            )
+        scaled_env = action_scale.Wrapper(
+            base_env, minimum=-1.0, maximum=1.0
+        )
+        self._env = DmControlCompatibilityV0(
+            scaled_env,
+            render_mode='rgb_array' if self.visual else None,
+            render_height=self.image_size,
+            render_width=self.image_size,
+            camera_id=self._camera_id,
+        )
+
+        if self.visual:
+            self.observation_space = Box(
+                low=0,
+                high=255,
+                shape=(self.frame_stack * 3, self.image_size, self.image_size),
+                dtype=np.uint8,
+            )
+        else:
+            obs_dim = sum(
+                int(np.prod(spec.shape))
+                for spec in scaled_env.observation_spec().values()
+            )
+            self.observation_space = Box(
+                low=-np.inf,
+                high=np.inf,
+                shape=(obs_dim * self.frame_stack,),
+                dtype=np.float32,
+            )
+        action_shape = scaled_env.action_spec().shape
+        self.action_space = Box(
+            low=-np.ones(action_shape, dtype=np.float32),
+            high=np.ones(action_shape, dtype=np.float32),
+            dtype=np.float32,
+        )
+
+        self.max_ep_timesteps = max(
+            1, (self.horizon + self.frame_skip - 1) // self.frame_skip
+        )
+        self.t = 0
+        self.queue = deque(maxlen=self.frame_stack)
+
+    def _get_obs(self, obs):
+        if self.visual:
+            return np.asarray(self._env.render(), dtype=np.uint8).transpose(
+                2, 0, 1
+            )
+        return np.concatenate(
+            [np.asarray(v, dtype=np.float32).flatten() for v in obs.values()]
+        ).astype(np.float32)
+
+    def reset(self, *, seed=None, options=None):
+        del seed, options  # RNG is fixed via the constructor seed.
+        obs, _ = self._env.reset()
+        self.t = 0
+        obs = self._get_obs(obs)
+        self.queue.clear()
+        for _ in range(self.frame_stack):
+            self.queue.append(obs)
+        return np.concatenate(list(self.queue), axis=0), {}
+
+    def step(self, action):
+        action = np.asarray(action, dtype=np.float32).reshape(
+            self.action_space.shape
+        )
+        self.t += 1
+        reward = 0.0
+        last = False
+        for _ in range(self.frame_skip):
+            obs, r, terminated, truncated, _ = self._env.step(action)
+            reward += float(r)
+            last = bool(terminated or truncated)
+            if last:
+                break
+        obs = self._get_obs(obs)
+        self.queue.append(obs)
+        done = last or self.t >= self.max_ep_timesteps
+        return (
+            np.concatenate(list(self.queue), axis=0),
+            reward,
+            False,
+            done,
+            {},
+        )
+
+    def close(self):
+        self._env.close()
+
+
+def make_eval_vec_env(
+    env_name: str,
+    seed: int,
+    num_envs: int,
+    frame_skip: int = 1,
+    frame_stack: int = 1,
+    horizon: int = 1000,
+    visual: bool = False,
+    image_size: int = 84,
+    camera: int = 0,
+):
+    """Create ``num_envs`` parallel DMControl eval envs in a SyncVectorEnv.
+
+    Sub-env ``i`` is seeded with ``seed + i * 100``.
+    """
+
+    def _env_fn(env_seed):
+        def _thunk():
+            return _DMCVectorEnv(
+                env_name,
+                seed=env_seed,
+                visual=visual,
+                frame_skip=frame_skip,
+                frame_stack=frame_stack,
+                horizon=horizon,
+                image_size=image_size,
+                camera=camera,
+            )
+
+        return _thunk
+
+    return SyncVectorEnv(
+        [_env_fn(seed + i * 100) for i in range(num_envs)]
+    )
+
+
 def make_dmc_env(
     env_name: str,
     seed: int = 0,
@@ -219,20 +389,21 @@ def make_dmc_env(
     image_size: int = 84,
     camera: int = 0,
     monitor: bool = True,
+    num_eval_envs: int = 10,
 ):
-    """Create a DMControl train/eval env pair.
+    """Create a single DMControl train env and a parallel eval env.
 
-    This mirrors ``make_env_and_datasets`` from ``envs/env_utils.py`` and
-    returns ``(env, eval_env, None, None)``. DMControl is online-only, so the
-    dataset slots are always ``None``; they are kept for interface
-    compatibility with the offline pipelines.
+    Returns ``(env, eval_env, None, None)``. ``env`` is a single training env;
+    ``eval_env`` is a ``SyncVectorEnv`` containing ``num_eval_envs`` parallel
+    evaluation envs (sub-env ``i`` seeded with ``eval_seed + i * 100``).
+    DMControl is online-only, so the dataset slots are always ``None``.
 
     Args:
         env_name: ``"<domain>-<task>"``, e.g. ``"cheetah-run"``,
             ``"walker-walk"``, ``"quadruped-walk"``,
             ``"pendulum-swingup_dense"``.
         seed: Seed for the training env.
-        eval_seed: Seed for the evaluation env. Defaults to ``seed + 1000``.
+        eval_seed: Base seed for the evaluation envs. Defaults to ``seed + 1000``.
         frame_skip: Number of raw env steps per agent step (rewards summed).
         frame_stack: Number of observations concatenated into one state.
         horizon: Raw env-step horizon; episode length in agent steps is
@@ -240,8 +411,8 @@ def make_dmc_env(
         visual: Return stacked RGB frames instead of state observations.
         image_size: Render size for visual observations / ``render()``.
         camera: Camera id used by ``render`` (quadruped defaults to 2).
-        monitor: Wrap both envs with ``EpisodeMonitor`` so ``evaluate`` logs
-            ``episode/return``, ``episode/length``, etc.
+        monitor: Wrap the training env with ``EpisodeMonitor``.
+        num_eval_envs: Number of parallel evaluation environments.
 
     Returns:
         ``(env, eval_env, None, None)``.
@@ -259,23 +430,22 @@ def make_dmc_env(
         image_size=image_size,
         camera=camera,
     )
-    eval_env = DMControlEnv(
-        task=env_name,
+    if monitor:
+        env = EpisodeMonitor(env)
+
+    eval_env = make_eval_vec_env(
+        env_name,
         seed=eval_seed,
-        visual=visual,
+        num_envs=num_eval_envs,
         frame_skip=frame_skip,
         frame_stack=frame_stack,
         horizon=horizon,
+        visual=visual,
         image_size=image_size,
         camera=camera,
     )
 
-    if monitor:
-        env = EpisodeMonitor(env)
-        eval_env = EpisodeMonitor(eval_env)
-
-    # Initialise both envs (same convention as make_env_and_datasets).
+    # Initialise the training env (same convention as make_env_and_datasets).
     env.reset()
-    eval_env.reset()
 
     return env, eval_env, None, None
