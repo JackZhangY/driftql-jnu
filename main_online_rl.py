@@ -233,7 +233,7 @@ def main(_):
             action = env.action_space.sample()
         else:
             sample_kwargs = {}
-            if config['agent_name'] == 'qgdp':
+            if config['agent_name'] in ('qgdp', 'wqgdp'):
                 # Online interaction uses a single stochastic sample.
                 sample_kwargs['eval_bon'] = -1
             action = agent.sample_actions(

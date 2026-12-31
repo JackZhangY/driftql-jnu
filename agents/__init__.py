@@ -28,6 +28,7 @@ _OFFLINE_AGENT_SPECS = {
 
 _ONLINE_AGENT_SPECS = {
     'qgdp': ('agents.online.qgdp', 'QGDPAgent'),
+    'wqgdp': ('agents.online.wqgdp', 'WQGDPAgent'),
 }
 
 
