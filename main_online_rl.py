@@ -235,7 +235,7 @@ def evaluate_parallel(
 def main(_):
     save_root = FLAGS.save_dir
     FLAGS.save_dir = os.path.join(
-        os.path.expanduser('~/all_logs'),
+        os.path.expanduser('~/autodl-tmp'),
         save_root,
         'online',
         FLAGS.agent['agent_name'],
